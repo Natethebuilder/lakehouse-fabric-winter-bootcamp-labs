@@ -4,15 +4,19 @@
 
 .DESCRIPTION
     The MicroHack platform runs this script once per participant, in parallel, with Az PowerShell
-    and the Azure CLI already signed in to that participant's subscription. The script:
-      1. deploys main.bicep (one Microsoft.Fabric/capacities F2) into the participant's resource
-         group with region fallback; only the deploying identity administers the capacity;
-      2. waits until the capacity is Active and resolves its Fabric capacity ID;
-      3. creates or reuses the participant's event-unique Fabric workspace, assigns it to that
+    and the Azure CLI already signed in to that participant's subscription. Only the 'resourcegroup'
+    deployment type is supported. The script:
+      1. removes the Owner role the platform grants the participant on their resource group, and any
+         Contributor or access-administrator role there, and makes sure the participant is Reader;
+      2. deploys main.bicep (one Microsoft.Fabric/capacities F2) into that resource group with region
+         fallback, then checks the participant's access again; only the deploying identity
+         administers the capacity;
+      3. waits until the capacity is Active and resolves its Fabric capacity ID;
+      4. creates or reuses the participant's event-unique Fabric workspace, assigns it to that
          capacity, keeps its Spark runtime on 2.0 and grants the participant the Contributor role;
-      4. emits the workspace and capacity details as HackboxCredential entries, only after success.
+      5. emits the workspace and capacity details as HackboxCredential entries, only after success.
     It creates no lakehouse or other item: Challenge 1 starts from the empty workspace.
-    See README.md in this folder for tenant prerequisites, cost, quota and cleanup.
+    See README.md in this folder for tenant prerequisites, participant access, cost, quota and cleanup.
 #>
 param(
     [Parameter(Mandatory=$true)]
@@ -32,6 +36,19 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Set-StrictMode -Version Latest
+
+# Validate the platform inputs here: the param block stays exactly as the platform contract documents it.
+# 'subscription' and 'resourcegroup-with-subscriptionowner' make every participant Owner of the subscription,
+# so they are refused before any Azure call.
+if ($DeploymentType -ne 'resourcegroup') {
+    throw ("Deployment type '$DeploymentType' is not supported: it makes participants Owner of the subscription. " +
+        "Set deploymentType to 'resourcegroup' in lab-defaults.json.")
+}
+if ([string]::IsNullOrWhiteSpace($ResourceGroupName)) {
+    throw "Deployment type 'resourcegroup' requires the participant's ResourceGroupName."
+}
+$labResourceGroup = $ResourceGroupName
+
 . (Join-Path $PSScriptRoot 'fabric-lab-helpers.ps1')
 
 $labSku = 'F2'
@@ -43,7 +60,6 @@ Assert-LabCommand -Name @(
     'Update-MhhToken', 'Get-AzContext', 'Get-AzAccessToken'
 )
 
-# Validate the platform inputs here: the param block stays exactly as the platform contract documents it.
 if ($SubscriptionId -notmatch $LabGuidPattern) { throw "SubscriptionId '$SubscriptionId' is not a subscription ID." }
 $participantIds = @(ConvertTo-LabParticipantIdList -Value $AllowedEntraUserIds)
 if ($participantIds.Count -eq 0) { throw "AllowedEntraUserIds must contain the participant's Entra object ID." }
@@ -57,17 +73,6 @@ if ($null -eq $context -or $context.Subscription.Id -ne $SubscriptionId) {
 try { $eventName = [string](Get-MhhGroupName).GroupName }
 catch { throw "No MicroHack event ID is available (set MHH_EVENTID for a local test): $($_.Exception.Message)" }
 if (-not $eventName) { throw 'Get-MhhGroupName returned no group name.' }
-
-if ($DeploymentType -eq 'subscription') {
-    # The platform creates no resource group in subscription mode: derive a stable one for this lab.
-    $labResourceGroup = 'rg-zava-lakehouse-' + (Get-MhhStableHash -Value (@($eventName, $SubscriptionId) + $participantIds) -Length 12)
-}
-elseif ([string]::IsNullOrWhiteSpace($ResourceGroupName)) {
-    throw "DeploymentType '$DeploymentType' requires the participant's ResourceGroupName."
-}
-else {
-    $labResourceGroup = $ResourceGroupName
-}
 
 # Only the deploying identity administers the capacity; participants never do.
 $principal = Get-LabDeployingPrincipal
@@ -92,6 +97,16 @@ $workspaceDescription = "Zava Lakehouse MicroHack workspace for $userNames. Even
     'delete it after the event.'
 Write-LabLog "Participant(s) $userNames; workspace '$workspaceName'; capacity '$capacityName' in '$labResourceGroup'."
 
+# Participants must not administer their resource group. The platform makes them its Owner whenever it
+# provisions the scope, so every run removes that grant before deploying and leaves them Reader.
+$labScope = "/subscriptions/$SubscriptionId/resourceGroups/$labResourceGroup"
+if (Test-LabResourceGroup -SubscriptionId $SubscriptionId -ResourceGroupName $labResourceGroup) {
+    Sync-LabParticipantAccess -SubscriptionId $SubscriptionId -Scope $labScope -ParticipantId $participantIds
+}
+else {
+    Write-LabLog "Resource group '$labResourceGroup' does not exist yet; participant access is set after the deployment creates it."
+}
+
 # shared-deploy-lab.ps1 registers Microsoft.Fabric once per subscription. Re-check here, and register
 # only if that hook did not run, for example in a local test.
 Wait-LabProviderRegistration -SubscriptionId $SubscriptionId -Namespace 'Microsoft.Fabric'
@@ -114,10 +129,10 @@ if ($null -ne $existingCapacity -and
 }
 
 Write-LabLog "Deploying capacity '$capacityName' ($labSku); regions in order: $($candidateRegions -join ', ')."
+# No -RgOwnerEntraObjectIds: the helper would make the participants Owner again on every attempt.
 $deployment = Invoke-MhhDeploymentWithRegionFallback `
     -PreferredLocations $candidateRegions `
     -ResourceGroupName $labResourceGroup `
-    -RgOwnerEntraObjectIds $participantIds `
     -TemplateFile (Join-Path $PSScriptRoot 'main.bicep') `
     -TemplateParameterObject @{
         capacityName           = $capacityName
@@ -126,6 +141,10 @@ $deployment = Invoke-MhhDeploymentWithRegionFallback `
     } `
     -DeploymentNamePrefix 'zavalh'
 Write-LabLog "Template deployed in region '$([string](Get-LabValue $deployment 'LocationUsed'))'."
+
+# Region fallback may have recreated the resource group, so check participant access again. A privileged
+# role that cannot be removed stops the lab here, before any credential is emitted.
+Sync-LabParticipantAccess -SubscriptionId $SubscriptionId -Scope $labScope -ParticipantId $participantIds
 
 $capacity = Wait-LabCapacityActive -SubscriptionId $SubscriptionId -ResourceGroupName $labResourceGroup -Name $capacityName
 $capacityRegion = ([string](Get-LabValue $capacity 'location')).Replace(' ', '').ToLowerInvariant()
@@ -226,13 +245,5 @@ Write-LabLog "Lab ready: workspace '$workspaceName' on capacity '$capacityName' 
         name  = 'Fabric capacity region'
         value = $regionLabel
         note  = "Azure region $capacityRegion."
-    }
-}
-if ($DeploymentType -eq 'subscription') {
-    @{ HackboxCredential = @{
-            name  = 'Lab Resource Group'
-            value = $labResourceGroup
-            note  = 'Holds your Fabric capacity.'
-        }
     }
 }

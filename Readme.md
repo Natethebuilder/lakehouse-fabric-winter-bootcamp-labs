@@ -57,7 +57,8 @@ After completing this MicroHack you will be able to:
 The MicroHack lab automation prepares each participant before the session.
 Your dashboard lists:
 
-- your lab account, for Fabric and Azure sign-in;
+- your lab account, for Fabric and Azure sign-in. In Azure it is Reader on your
+  resource group and subscription: it can see your capacity but not change it;
 - **Fabric workspace** and **Fabric workspace URL**: your own empty workspace;
 - **Fabric capacity**, **Fabric capacity SKU** and **Fabric capacity region**:
   the dedicated, Active F2 assigned to that workspace;

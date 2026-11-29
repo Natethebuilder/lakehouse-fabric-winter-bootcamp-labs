@@ -8,7 +8,17 @@ $LabArmEndpoint = 'https://management.azure.com'
 $LabFabricEndpoint = 'https://api.fabric.microsoft.com'
 $LabFabricArmApiVersion = '2023-11-01'
 $LabProviderApiVersion = '2021-04-01'
+$LabAuthorizationApiVersion = '2022-04-01'
 $LabGuidPattern = '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
+
+# Built-in Azure role definition IDs are the same in every tenant. Roles are matched by these IDs, never by name.
+$LabReaderRoleId = 'acdd72a7-3385-48ef-bd42-f606fba81ae7'
+$LabPrivilegedRoleNames = @{
+    '8e3af657-a8ff-443c-a75c-2fe8c4bcb635' = 'Owner'
+    'b24988ac-6180-42a0-ab88-20f7382dd24c' = 'Contributor'
+    '18d7d88d-d35e-4fb5-a5c3-7773c20a72d9' = 'User Access Administrator'
+    'f58310d9-a9f6-439a-9e8d-f62e7b41a168' = 'Role Based Access Control Administrator'
+}
 
 function Write-LabLog {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '',
@@ -499,4 +509,100 @@ function Grant-LabWorkspaceRole {
     Invoke-LabRestRequest -Audience Fabric -Method PATCH -Uri "/v1/workspaces/$WorkspaceId/roleAssignments/$assignmentId" `
         -Body @{ role = $Role } | Out-Null
     return "changed from $currentRole"
+}
+
+function Get-LabStableGuid {
+    # A deterministic GUID, so that a rerun reuses the same role assignment name.
+    param([Parameter(Mandatory)][string]$Value)
+    $hash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Value.ToLowerInvariant()))
+    return [guid]::new([byte[]]$hash[0..15]).ToString()
+}
+
+function Test-LabResourceGroup {
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroupName)
+    $uri = "/subscriptions/$SubscriptionId/resourcegroups/${ResourceGroupName}?api-version=$LabProviderApiVersion"
+    return (Invoke-LabRestRequest -Audience Arm -Uri $uri -PassThruStatus 404).StatusCode -ne 404
+}
+
+function Get-LabRoleDefinitionGuid {
+    param([AllowNull()][object]$Assignment)
+    $roleDefinitionId = [string](Get-LabValue (Get-LabValue $Assignment 'properties') 'roleDefinitionId')
+    return ($roleDefinitionId.TrimEnd('/') -split '/')[-1].ToLowerInvariant()
+}
+
+function Get-LabScopeRoleAssignment {
+    # The principal's active role assignments defined at exactly $Scope. Assignments inherited from a higher
+    # scope and assignments on resources inside the scope are left out.
+    param([Parameter(Mandatory)][string]$Scope, [Parameter(Mandatory)][string]$PrincipalId)
+    $filter = [uri]::EscapeDataString("principalId eq '$PrincipalId'")
+    $uri = "$Scope/providers/Microsoft.Authorization/roleAssignments?api-version=$LabAuthorizationApiVersion&`$filter=$filter"
+    Get-LabRestCollection -Audience Arm -Uri $uri | Where-Object {
+        $properties = Get-LabValue $_ 'properties'
+        [string](Get-LabValue $properties 'principalId') -ieq $PrincipalId -and
+        ([string](Get-LabValue $properties 'scope')).TrimEnd('/') -ieq $Scope.TrimEnd('/')
+    }
+}
+
+function Sync-LabParticipantAccess {
+    # Leaves each participant Reader at exactly $Scope. Removes their Owner, Contributor, User Access
+    # Administrator and Role Based Access Control Administrator assignments there, confirms the removal
+    # with a bounded wait, then makes sure they hold Reader. Other principals and inherited assignments stay.
+    param(
+        [Parameter(Mandatory)][string]$SubscriptionId,
+        [Parameter(Mandatory)][string]$Scope,
+        [Parameter(Mandatory)][string[]]$ParticipantId,
+        [int]$Checks = 18,
+        [int]$DelaySeconds = 10
+    )
+    $readerDefinitionId = "/subscriptions/$SubscriptionId/providers/Microsoft.Authorization/roleDefinitions/$LabReaderRoleId"
+    foreach ($principalId in $ParticipantId) {
+        for ($check = 1; ; $check++) {
+            $privileged = @(Get-LabScopeRoleAssignment -Scope $Scope -PrincipalId $principalId |
+                    Where-Object { $LabPrivilegedRoleNames.ContainsKey((Get-LabRoleDefinitionGuid $_)) })
+            if ($privileged.Count -eq 0) { break }
+            if ($check -gt $Checks) {
+                $roles = @($privileged | ForEach-Object { $LabPrivilegedRoleNames[(Get-LabRoleDefinitionGuid $_)] } |
+                        Sort-Object -Unique) -join ', '
+                throw ("Participant $principalId still holds $roles at $Scope after $Checks checks. Participants must " +
+                    'not administer their resource group, so the lab stops before emitting credentials.')
+            }
+            foreach ($assignment in $privileged) {
+                $role = $LabPrivilegedRoleNames[(Get-LabRoleDefinitionGuid $assignment)]
+                $assignmentPath = [string](Get-LabValue $assignment 'id')
+                Write-LabLog "Removing $role from participant $principalId at $Scope."
+                try {
+                    Invoke-LabRestRequest -Audience Arm -Method DELETE -Uri "${assignmentPath}?api-version=$LabAuthorizationApiVersion" `
+                        -PassThruStatus 404 | Out-Null
+                }
+                catch {
+                    throw "Could not remove $role from participant $principalId at ${Scope}: $($_.Exception.Message)"
+                }
+            }
+            Start-Sleep -Seconds $DelaySeconds
+        }
+        for ($check = 1; ; $check++) {
+            $readers = @(Get-LabScopeRoleAssignment -Scope $Scope -PrincipalId $principalId |
+                    Where-Object { (Get-LabRoleDefinitionGuid $_) -eq $LabReaderRoleId })
+            if ($readers.Count -gt 0) { break }
+            if ($check -gt $Checks) { throw "Participant $principalId has no Reader role at $Scope after $Checks checks." }
+            $assignmentPath = "$Scope/providers/Microsoft.Authorization/roleAssignments/" +
+                (Get-LabStableGuid -Value "zava-lakehouse-reader|$Scope|$principalId")
+            Write-LabLog "Granting participant $principalId Reader at $Scope."
+            try {
+                $response = Invoke-LabRestRequest -Audience Arm -Method PUT -Uri "${assignmentPath}?api-version=$LabAuthorizationApiVersion" `
+                    -Body @{ properties = @{ roleDefinitionId = $readerDefinitionId; principalId = $principalId; principalType = 'User' } } `
+                    -PassThruStatus 409
+            }
+            catch {
+                throw "Could not grant participant $principalId Reader at ${Scope}: $($_.Exception.Message)"
+            }
+            # RoleAssignmentExists means another assignment already grants Reader; the next check lists it.
+            if ($response.StatusCode -eq 409 -and
+                [string](Get-LabValue (Get-LabValue $response.Body 'error') 'code') -ne 'RoleAssignmentExists') {
+                throw (Format-LabRestError -Method PUT -Uri $assignmentPath -StatusCode 409 -Body $response.Body)
+            }
+            Start-Sleep -Seconds $DelaySeconds
+        }
+        Write-LabLog "Participant $principalId holds Reader and no Owner, Contributor or access-administrator role at $Scope."
+    }
 }
