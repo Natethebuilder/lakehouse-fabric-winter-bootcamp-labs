@@ -100,7 +100,8 @@ Report blockers and stop.
 The lab automation assigns that capacity to your workspace only and keeps
 the workspace on Fabric Runtime 2.0, which supports MLVs. As a workspace
 Contributor you can read the workspace's capacity assignment (ID and region)
-in Fabric and the capacity's state in Azure, but you do not administer the
+in Fabric. In Azure you are Reader on your resource group and subscription, so
+you can see the capacity's state but not change it. You do not administer the
 capacity, so Fabric's own capacity list may not show it to you. If anything
 differs from your dashboard, ask the instructor. Do not test access by
 creating items. Your Fabric permissions are the authorization boundary:

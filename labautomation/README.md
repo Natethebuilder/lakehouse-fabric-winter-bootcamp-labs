@@ -6,16 +6,18 @@ The platform publishes neither this folder nor its files to participants or coac
 
 Before the session, every participant receives **their own empty Fabric workspace on their own
 dedicated, Active F2 capacity**. Several participants share one Azure subscription; each has their
-own resource group, capacity and workspace. Nothing else is created: Challenge 1 creates the
-lakehouse, uploads, notebooks and pipeline from the empty workspace, as the labs require.
+own resource group, capacity and workspace. In Azure, participants are only **Reader**: the lab
+removes the Owner role the platform gives them on their resource group. Nothing else is created:
+Challenge 1 creates the lakehouse, uploads, notebooks and pipeline from the empty workspace, as the
+labs require.
 
 | File | Purpose |
 | --- | --- |
 | `lab-defaults.json` | Platform settings: resource-group scope, 5 labs per subscription, licenses, regions, cost, quality and content preparation. |
 | `shared-deploy-lab.ps1` | Once per subscription, before any lab: registers `Microsoft.Fabric` and logs a quota pre-flight. Creates nothing and emits no credentials. |
-| `deploy-lab.ps1` | Once per participant: capacity, workspace, workspace role and dashboard entries. |
+| `deploy-lab.ps1` | Once per participant: participant access on the resource group, capacity, workspace, workspace role and dashboard entries. |
 | `main.bicep` | The participant's `Microsoft.Fabric/capacities` resource (F2). |
-| `fabric-lab-helpers.ps1` | Functions both hooks dot-source: REST calls with throttling and long-running operations, provider, capacity and workspace helpers. |
+| `fabric-lab-helpers.ps1` | Functions both hooks dot-source: REST calls with throttling and long-running operations, provider, capacity, workspace and role assignment helpers. |
 
 The hooks use only PowerShell 7 and Az PowerShell, which the platform runner provides. They need no
 Python, module installation or Azure CLI extension.
@@ -26,14 +28,17 @@ Python, module installation or Azure CLI extension.
 flowchart LR
     P[Platform: participant resource group<br/>participant = Owner] --> D[deploy-lab.ps1]
     S[shared-deploy-lab.ps1<br/>once per subscription:<br/>register Microsoft.Fabric] --> D
+    D --> A[Participant: Reader on the group<br/>Owner removed]
     D --> C[F2 capacity zavalh...<br/>admin: platform service principal]
     D --> W[Empty workspace zava-lakehouse-...<br/>on that capacity, Runtime 2.0]
     W --> R[Participant: Contributor]
     D --> H[Dashboard entries]
 ```
 
-1. **Resource group**, created by the platform. The participant is Owner of it and Reader on the
-   subscription, which lets them see their capacity's state in Azure.
+1. **Resource group**, created by the platform, which makes the participant its Owner.
+   `deploy-lab.ps1` removes that grant, so the participant ends up **Reader** on the resource group
+   and on the subscription: they can see their capacity's state in Azure but cannot change it. See
+   [Participant access in Azure](#participant-access-in-azure).
 2. **Fabric capacity** `zavalh<hash>`, SKU F2, in the first preferred region that offers F2. Its only
    capacity administrator is the deploying identity, the platform service principal, by object ID.
    Participants are not capacity administrators.
@@ -53,7 +58,6 @@ flowchart LR
 | `Fabric capacity` | Capacity name |
 | `Fabric capacity SKU` | `F2` |
 | `Fabric capacity region` | Region as Fabric shows it, for example `Sweden Central` |
-| `Lab Resource Group` | Only for `deploymentType: subscription`, where the platform shows no resource group itself. |
 
 The platform adds its own entries, such as `Resource Group Name`, `Subscription ID` and the lab
 account's sign-in details. The participant content refers to these names, so keep them in sync if
@@ -63,18 +67,22 @@ you rename one.
 
 `deploy-lab.ps1` runs once per participant, in parallel:
 
-1. Validates its inputs in the script body. The param block matches the platform contract exactly.
+1. Validates its inputs in the script body and refuses any deployment type other than
+   `resourcegroup`. The param block matches the platform contract exactly.
 2. Reads the deploying identity's object ID from the `oid` claim of its own ARM token, with no
    Microsoft Graph call, and stops if that identity is also a participant.
-3. Re-checks that `Microsoft.Fabric` is registered, registering it only if the shared hook did not.
-4. Keeps the preferred regions whose `Microsoft.Fabric/skus` list offers F2, with a warning for each
+3. Removes the participant's Owner and other privileged roles on the resource group and makes sure
+   they hold Reader; see [Participant access in Azure](#participant-access-in-azure).
+4. Re-checks that `Microsoft.Fabric` is registered, registering it only if the shared hook did not.
+5. Keeps the preferred regions whose `Microsoft.Fabric/skus` list offers F2, with a warning for each
    region it skips.
-5. Deploys `main.bicep` with `Invoke-MhhDeploymentWithRegionFallback`, passing the participants as
-   `-RgOwnerEntraObjectIds` so they keep Owner if the helper recreates the resource group.
-6. Waits until the capacity is Active, then finds its Fabric capacity ID through `GET /v1/capacities`.
-7. Creates or reuses the workspace (`POST /v1/workspaces` with `capacityId`), assigns it to the
+6. Deploys `main.bicep` with `Invoke-MhhDeploymentWithRegionFallback`. It deliberately does not pass
+   `-RgOwnerEntraObjectIds`, which would make the participants Owner again on every attempt. It then
+   checks participant access again, because region fallback may have recreated the resource group.
+7. Waits until the capacity is Active, then finds its Fabric capacity ID through `GET /v1/capacities`.
+8. Creates or reuses the workspace (`POST /v1/workspaces` with `capacityId`), assigns it to the
    current capacity, checks the Spark runtime and grants the Contributor role.
-8. Emits the dashboard entries.
+9. Emits the dashboard entries.
 
 Every REST call first refreshes the platform credential with `Update-MhhToken`. Calls retry `429` and
 `5xx` responses after `Retry-After`, or with jittered backoff when no header is sent. They follow
@@ -92,7 +100,47 @@ and send tokens only to `management.azure.com` and `api.fabric.microsoft.com`. E
 - Every step converges rather than duplicating. An existing capacity is updated in place, and a
   paused one is resumed first. An existing workspace is reused and moved to the current capacity if
   region fallback recreated it. A runtime other than 2.0 is reset. An existing role assignment is
-  checked and corrected, never added twice.
+  checked and corrected, never added twice. A participant's Reader assignment on the resource group
+  has a stable name and is added only when missing.
+
+### Participant access in Azure
+
+Participants must not administer their resource group, so the lab supports only
+`deploymentType: resourcegroup`. `deploy-lab.ps1` refuses `subscription` and
+`resourcegroup-with-subscriptionowner` before any Azure call, because both make every participant
+Owner of the subscription.
+
+For `resourcegroup`, the platform makes each participant Owner of their resource group and Reader on
+the subscription. Before deploying, and again after the deployment, `deploy-lab.ps1` converges each
+participant's role assignments at exactly the resource group's scope:
+
+| Role | Role definition ID | At the resource group |
+| --- | --- | --- |
+| Owner | `8e3af657-a8ff-443c-a75c-2fe8c4bcb635` | Removed |
+| Contributor | `b24988ac-6180-42a0-ab88-20f7382dd24c` | Removed |
+| User Access Administrator | `18d7d88d-d35e-4fb5-a5c3-7773c20a72d9` | Removed |
+| Role Based Access Control Administrator | `f58310d9-a9f6-439a-9e8d-f62e7b41a168` | Removed |
+| Reader | `acdd72a7-3385-48ef-bd42-f606fba81ae7` | Granted if missing |
+
+- Roles are matched by role definition ID, never by name. After deleting, the script lists the
+  assignments again until none of these roles is left, for at most about three minutes, and then
+  until Reader appears.
+- Assignments inherited from the subscription, assignments on resources inside the group, other
+  roles at the group and other principals' assignments are left alone.
+- Every run repeats the check, because the platform grants Owner again whenever it provisions the
+  scope, and region fallback may recreate the group without any participant role.
+- If a privileged role cannot be removed, or Reader cannot be granted, the lab fails before any
+  dashboard entry is emitted.
+
+The participant ends up Reader on the resource group and the subscription. They can see their
+capacity and its state in Azure, but cannot pause, resize or delete it, or grant access to anyone.
+Their Fabric workspace role is unaffected.
+
+**Not yet verified:** the MicroHack documentation does not describe removing the Owner role that the
+platform grants. In the pilot, confirm that each participant ends up as Reader on their resource
+group, for example with `az role assignment list --resource-group <group> --assignee <participant UPN>`.
+Also confirm that the platform does not grant Owner again during the event outside a `deploy-lab.ps1`
+run.
 
 ## Prerequisites
 
@@ -142,7 +190,8 @@ the platform neither assigns a seat nor includes one in its cost forecast. Befor
 
 ### Azure subscription and quota
 
-The platform service principal is Owner of each subscription, as the platform guarantees.
+The platform service principal is Owner of each subscription, as the platform guarantees. It needs
+that role to remove the participants' Owner role and grant them Reader.
 
 Fabric capacity-unit (CU) quota is set per subscription **and per region**. An F2 uses 2 CU, so with
 `labsPerSubscription: 5` each subscription needs at least 10 CU in the region where its labs land.
@@ -201,8 +250,8 @@ az resource invoke-action --action resume --api-version 2023-11-01 --ids <capaci
 
 While a capacity is paused, the participant's items keep their data but nothing runs. Resume it a few
 minutes before the session. Rerunning the lab deployment also resumes a paused capacity, because a
-lab is only ready with an Active capacity. Participants own their resource group through the
-platform, so they could pause or resize their capacity in Azure, but the labs tell them not to.
+lab is only ready with an Active capacity. Participants are Reader in Azure, so they cannot pause,
+resume or resize their capacity themselves.
 
 ## Local testing
 
@@ -236,7 +285,10 @@ New-AzResourceGroup -Name $rg -Location swedencentral
   becomes the capacity administrator and the workspace Admin, so the tenant settings above must
   include it.
 - Pass **another** user's object ID as the participant. The script refuses a participant that is
-  also the deploying identity, because that identity must stay workspace Admin.
+  also the deploying identity, because that identity must stay workspace Admin. The script removes
+  any Owner, Contributor or access-administrator role that user holds on the test resource group and
+  grants them Reader there.
+- Only `-DeploymentType resourcegroup` runs; the other types are refused.
 - The container's helper cmdlets are local stand-ins for the platform versions. They are enough to
   test the script logic and the parameter contract.
 - The test creates a billed F2. Afterwards, delete the test workspace from its workspace settings or
@@ -266,6 +318,9 @@ Remove any extra workspaces created by hand for optional Challenge 5 in the same
 
 | Job log shows | Likely cause | Fix |
 | --- | --- | --- |
+| `Deployment type '...' is not supported` | `lab-defaults.json` asks for `subscription` or `resourcegroup-with-subscriptionowner` | Set `deploymentType` to `resourcegroup` and reimport |
+| `Could not remove Owner from participant ...` or `Participant ... still holds Owner ...` | The platform service principal cannot delete role assignments on the resource group, or the deletion did not take effect | Check that the platform service principal is still Owner of the subscription, then rerun the lab |
+| `Could not grant participant ... Reader` | The platform service principal cannot create the Reader assignment | As above |
 | `POST /v1/workspaces returned HTTP 401` or `403` | The tenant settings exclude the platform service principal | Enable both developer settings and, if restricted, **Create workspaces** for a group that contains it, then rerun |
 | `Fabric does not list capacity ... as Active` | The deploying identity cannot read the capacity in Fabric | Check **Service principals can call Fabric public APIs**; the capacity's administrator must be the deploying identity |
 | `None of the preferred regions offers Fabric F2` | No preferred region offers F2 to the subscription | Add regions to `preferredLocation` and reimport |
@@ -281,7 +336,11 @@ Remove any extra workspaces created by hand for optional Challenge 5 in the same
 labeled Testing anyway. The template builds and lints. Both hooks parse, pass PSScriptAnalyzer and
 match the documented parameter blocks. Offline runs against simulated platform helpers and REST
 endpoints cover first runs, reruns, region-fallback reassignment, paused capacities, throttling,
-long-running operations and failure cases. Run a pilot event before relying on it: a live
-deployment, tenant settings, quota and licenses have not yet been proven together. The pilot should
+long-running operations and failure cases. They also cover participant access: refused deployment
+types, privileged roles removed before and after deploying, Reader granted, reruns, a re-granted
+Owner, a recreated resource group, and failures that stop the lab before credentials. Run a pilot
+event before relying on it: a live deployment, tenant settings, quota and licenses have not yet been
+proven together. The pilot should confirm that participants end up as Reader and that the platform
+does not restore Owner; see [Participant access in Azure](#participant-access-in-azure). It should
 also confirm which ARM error code Fabric returns when the CU quota is exhausted, and whether region
 fallback retries it in the next region; see [Azure subscription and quota](#azure-subscription-and-quota).
